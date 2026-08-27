@@ -6,6 +6,8 @@ Provides tools to query and interact with Apple Calendar
 
 import subprocess
 import os
+import re
+from functools import lru_cache
 from datetime import datetime, timedelta
 from typing import Optional, List, Dict, Any
 from mcp.server.fastmcp import FastMCP
@@ -45,15 +47,66 @@ def run_applescript(script: str) -> str:
         raise Exception(f"AppleScript execution failed: {str(e)}")
 
 
-def format_applescript_date(date_str: str) -> str:
-    """Convert YYYY-MM-DD or YYYY-MM-DD HH:MM to AppleScript date format"""
+@lru_cache(maxsize=1)
+def _applescript_date_format() -> tuple:
+    """Determine the date format this system's AppleScript expects.
+
+    AppleScript parses `date "..."` literals according to the user's locale
+    settings, not according to a fixed grammar: a German system expects
+    "31.12.2026", a US English one "12/31/2026", a British one "31/12/2026".
+    Emitting the English long form ("December 31, 2026") therefore fails with
+    error -30720 ("Invalid date and time" / "Datum und Uhrzeit sind
+    ungueltig") on every non-English system, which breaks every tool in this
+    server that takes a date argument.
+
+    Rather than hardcoding one locale, probe the system's own short date
+    string once for a known date and derive the pattern from it.
+
+    Returns (date_format, datetime_format) as strftime patterns.
+    """
+    probe = (
+        'set d to current date\n'
+        'set day of d to 1\n'      # avoid overflow when switching months
+        'set month of d to 12\n'
+        'set day of d to 31\n'
+        'set year of d to 2026\n'
+        'return short date string of d'
+    )
     try:
-        if ' ' in date_str:
-            dt = datetime.strptime(date_str, "%Y-%m-%d %H:%M")
-            return dt.strftime("%B %d, %Y at %I:%M:%S %p")
-        else:
-            dt = datetime.strptime(date_str, "%Y-%m-%d")
-            return dt.strftime("%B %d, %Y")
+        out = subprocess.run(
+            ["osascript", "-e", probe],
+            capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+    except Exception:
+        out = ""
+
+    m = re.match(r"^(\d{1,4})([./-])(\d{1,2})\2(\d{1,4})$", out)
+    if not m:
+        # Unknown locale - keep the original English behaviour.
+        return ("%B %d, %Y", "%B %d, %Y at %I:%M:%S %p")
+
+    first, sep, _second, _third = m.groups()
+    if first in ("2026", "26"):
+        date_fmt = f"%Y{sep}%m{sep}%d"       # ISO-ish locales
+    elif first == "31":
+        date_fmt = f"%d{sep}%m{sep}%Y"       # de, en_GB, fr, ...
+    else:
+        date_fmt = f"%m{sep}%d{sep}%Y"       # en_US
+    return (date_fmt, date_fmt + " %H:%M:%S")
+
+
+def format_applescript_date(date_str: str) -> str:
+    """Convert YYYY-MM-DD or YYYY-MM-DD HH:MM[:SS] to AppleScript date format"""
+    date_fmt, datetime_fmt = _applescript_date_format()
+    if ' ' in date_str:
+        for pattern in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+            try:
+                return datetime.strptime(date_str, pattern).strftime(datetime_fmt)
+            except ValueError:
+                continue
+        return date_str
+    try:
+        return datetime.strptime(date_str, "%Y-%m-%d").strftime(date_fmt)
     except ValueError:
         return date_str
 
